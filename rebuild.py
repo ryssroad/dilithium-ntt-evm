@@ -1,140 +1,192 @@
 # SPDX-License-Identifier: MIT
-"""Rebuild the 28,352 gas runtime from pq-ratchets PR 766. Standard library only."""
-
-from hashlib import sha256
-from pathlib import Path
+"""Rebuild the interleaved NTT from the prior 27,912 gas runtime."""
+import hashlib
 import json
+from pathlib import Path
+from ratchet import evm_disasm as D
 
-ROOT = Path(__file__).resolve().parent
-ORIGINAL = "ac84cb5948e00b872794de69a0d753740a78f2580820aa1f4b6bc0a659f22295"
-EXPECTED = "03806e9e17533e87c49f8662f900fd29124915bfb4027cac4c6be3bd4d9ec121"
-B = bytes.fromhex
+root = Path(__file__).resolve().parent
+b = bytes.fromhex((root/'prior.hex').read_text())
+assert hashlib.sha256(b).hexdigest() == 'ea44c92da00ab9d0f095872e33bf3812814a483195185cd3bb295a6b0fdcbb21'
+steps = [(p, o, v) for p, o, v in D.disassemble(b)[0] if 202 <= p < 498]
+q = 8380417
+bias = (1 << 127) // q * q
 
+def push(n, l=0):
+    width = max(l, (n.bit_length() + 7) // 8)
+    return bytes([95 + width]) + n.to_bytes(width, 'big')
 
-def push(value, width=0):
-    width = max(width, (value.bit_length() + 7) // 8)
-    return bytes([0x5F + width]) + value.to_bytes(width, "big")
+def hx(s):
+    return bytes.fromhex(s)
 
-
-def table(old):
-    # The old LIFO table has a final zero followed by four batches.
-    # Each batch holds a zero, four rows of 18 constants, and a scale.
-    items = []
-    pos = 0x2A9
-    while pos < 0x724:
-        size = old[pos] - 0x5F
-        if not 0 <= size <= 32:
-            raise ValueError("Expected an immediate in the table")
-        items.append(old[pos : pos + 1 + size])
-        pos += size + 1
-    if pos != 0x724 or len(items) != 297 or items[0] != push(0):
-        raise ValueError("Unexpected original table")
-    stream = iter(items[1:])
-    result = bytearray()
-    for group in range(4):
-        if next(stream) != push(0):
-            raise ValueError("Missing group marker")
-        for row in range(4):
-            # At each row end one JUMP selects return, change scale, or next row.
-            destination = 15 if row else (12 if group else 4)
-            result += push(destination)
-            for _ in range(18):
-                result += next(stream)
-        result += next(stream)
-    result += push(12) + B("56")
-    return bytes(result)
-
-
-def build(old):
-    if sha256(old).hexdigest() != ORIGINAL:
-        raise ValueError("The input must be the exact 2,342-byte version from PR 766")
-    # Put all three second-pass entry points below 256 for PUSH1.
-    out = bytearray(B("610000565b") + old[0x91B:0x922] + old[0x724:0x910] + B("56"))
-    if any(out[idx] != 0x5B for idx in [4, 12, 15]):
-        raise ValueError("Bad continuation table")
-    if [out[i : i + 2] for i in (64, 115, 121)] != [B("6040"), B("6080"), B("6080")]:
-        raise ValueError("Unexpected shift sites")
-    # PC costs 2 gas. The extra bytes in PUSH9 cost no execution gas.
-    out[64:66] = B("58")
-    out[114:116] = push(128, 9)
-    out[128:130] = B("58")
-    out[1:3] = len(out).to_bytes(2, "big")
-    out += B("5b")
-    remap = {}
-    refs = []
-
-    def link(old_pc):
-        refs.append((len(out) + 1, old_pc))
-        out.extend(push(0, 2))
-
-    def keep(start, end):
-        remap[start] = len(out)
-        out.extend(old[start:end])
-
-    keep(0, 0x11)
-    link(0x922)
-    keep(0x14, 0x15)
-    link(0x2A8)
-    out += push(32)
-    link(0x241)
-    out += push(0)
-    # Keep REP32 below the current frame for the final carry check.
-    # M[32] holds the top-byte mask, M[64] the increment.
-    out += B("5f1963ffffffff90048063ff0000000260205280611fff025952")
-    link(0x22A)
-    out += push(36)
-    link(0x41)
-    out += push(4)
-    keep(0x41, 0x5B)
-    out += B("602051")
-    keep(0x7C, 0x94)
-    link(0x922)
-    keep(0x97, 0x98)
-    out += B("604051")
-    keep(0xB7, 0xCB)
-    mask = push(0xFFFFFF * sum(1 << (64 * i) for i in range(4)))
-    out += mask
-    keep(0xCE, 0x10C)
-    link(0x41)
-    keep(0x10F, 0x111)
-    keep(0x111, 0x225)
-    keep(0x22A, 0x22B)
-    out += B("63ff800000025f51")
-    keep(0x23C, 0x23D)
-    link(0x922)
-    keep(0x240, 0x241)
-    keep(0x241, 0x247)
-    out += mask
-    keep(0x24A, 0x29A)
-    link(0x241)
-    keep(0x29D, 0x29F)
-    link(0x111)
-    keep(0x2A2, 0x2A3)
-    keep(0x2A8, 0x2A9)
-    out += table(old)
-    keep(0x922, len(old))
-    for addr, src in refs:
-        if out[remap[src]] != 0x5B:
-            raise ValueError("Jump target is not a JUMPDEST")
-        out[addr : addr + 2] = remap[src].to_bytes(2, "big")
+def rewrite(program, sections, jumptable, replace=None):
+    out = bytearray()
+    ins, _ = D.disassemble(program)
+    links = []
+    start = {}
+    for pc, op, v in ins:
+        start[pc] = len(out)
+        alt = False
+        for x, y, s in sections:
+            if x <= pc < y:
+                if pc == x:
+                    if type(s) == bytes:
+                        out.extend(s)
+                    else:
+                        for el in s:
+                            if type(el) == bytes:
+                                out.extend(el)
+                            else:
+                                k, width = el
+                                links.append((len(out) + 1, width, k))
+                                out.extend(push(0, width))
+                alt = True
+                break
+        if alt:
+            continue
+        if pc in jumptable:
+            dst = jumptable[pc] if jumptable[pc] is not None else v
+            width = op - 95
+            links.append((len(out) + 1, width, dst))
+            out.extend(push(0, width))
+            continue
+        out += bytes([op]) if v is None else push(v, op - 95)
+    for loc, w, dst in links:
+        out[loc:loc + w] = start[dst].to_bytes(w, 'big')
+        assert out[start[dst]] == 91, (dst, start[dst])
     return bytes(out)
 
+class DAG:
 
-if __name__ == "__main__":
-    code = build(B((ROOT / "upstream-766.hex").read_text()))
-    candidate = json.loads((ROOT / "ntt28352.json").read_text())
-    verified = json.loads((ROOT / "ntt28352.verified.json").read_text())
-    if not (
-        sha256(code).hexdigest() == EXPECTED == verified["bytecode_sha256"]
-        and "0x" + code.hex() == candidate["bytecode"]
-        and candidate["source"] == (ROOT / "ntt28352.yul").read_text()
-        and sha256(candidate["source"].encode()).hexdigest()
-        == verified["report"]["source"]["source_sha256"]
-    ):
-        raise ValueError("Candidate or report mismatch")
-    print(
-        "Bytecode and source match the saved local report.",
-        len(code),
-        "bytes",
-        EXPECTED,
-    )
+    def __init__(self):
+        self.nodes = {}
+        self.leaves = {}
+        self.desc = {}
+        self.level = {}
+
+    def literal(self, n, value=None):
+        if value != None:
+            self.leaves[n] = push(value)
+        self.desc[n] = set()
+        self.level[n] = 0
+
+    def node(self, n, args, op, comm):
+        self.nodes[n] = [(args, op)]
+        if comm:
+            self.nodes[n].append((args[::-1], op))
+        self.desc[n] = set(args).union(*(self.desc[u] for u in args))
+        self.level[n] = 1 + sum((self.level[u] for u in args))
+
+    def solve(self, goal, fn, limit=8, beam=1500, show=False, alllevel=0):
+        prev = {goal: b''}
+        first = limit
+        result = {}
+        for r in range(limit + 1):
+            todo = list(prev.items())
+            seen = set(prev)
+            later = {}
+            while todo:
+                s, cod = todo.pop()
+                k = s[-1]
+                if k in s[:-1]:
+                    ix = 126 + len(s) - s[:-1].rindex(k)
+                    if ix <= 143:
+                        if s[:-1] not in seen:
+                            seen.add(s[:-1])
+                            todo.append((s[:-1], bytes([ix]) + cod))
+                        continue
+                if k in self.leaves and (k not in 'mR' or not any((k in self.desc[u] for u in s[:-1]))):
+                    if s[:-1] not in seen:
+                        seen.add(s[:-1])
+                        todo.append((s[:-1], self.leaves[k] + cod))
+                    continue
+                if k in self.nodes and (not any((k in self.desc[u] for u in s[:-1]))):
+                    for seq, op in self.nodes[k]:
+                        t = s[:-1] + seq
+                        if t not in seen:
+                            seen.add(t)
+                            todo.append((t, op + cod))
+                    continue
+                if fn(s):
+                    if s not in result or len(cod) < len(result[s]):
+                        result[s] = cod
+                        first = min(r, first)
+                    if len(result) > 160:
+                        break
+                if r >= min(first + alllevel, limit):
+                    continue
+                if len(s) > 27:
+                    continue
+                for i, el in enumerate(s[:-1]):
+                    if len(s) - i > 17:
+                        continue
+                    if el not in self.nodes and el not in self.leaves and (el not in s[i + 1:]):
+                        continue
+                    if (el not in self.leaves or el in 'mR') and el not in s[i + 1:] and any((el in self.desc[x] for x in s if x != el)):
+                        continue
+                    key = s[:i] + k + s[i + 1:-1] + el
+                    later.setdefault(key, bytes([142 + len(s) - i]) + cod)
+            if show:
+                print(r, len(prev), len(seen), len(later), len(result), flush=True)
+            if r >= min(first + alllevel, limit) or not later:
+                break
+            if len(later) > beam:
+
+                def rank(s):
+                    return len(s) * 0.7 + sum((self.level[x] for x in s)) * 0.11 - 0.62 * len({ch for ch in s if ch not in self.nodes})
+                keys = sorted(later, key=rank)[:beam]
+                prev = {s: later[s] for s in keys}
+            else:
+                prev = later
+        return result
+
+def header():
+    g = DAG()
+    g.literal('O')
+    g.literal('m', ((1 << 64) - 1) * ((1 << 128) + 1))
+    for n, (pair, off) in enumerate(zip(['ef', 'GH', 'AB', 'CD'], [0, 1024, 512, 1536])):
+        x = str(n)
+        y = str(n + 4)
+        g.node(x, 'O', (push(off) + hx('01') if off else b'') + hx('51'), False)
+        g.node(y, x, hx('60401c'), False)
+        g.node(pair[0], x + 'm', hx('16'), True)
+        g.node(pair[1], y + 'm', hx('16'), True)
+    g.node('E', 'e', hx('5f5102') + push(bias * ((1 << 128) + 1)) + hx('01'), False)
+    g.node('F', 'f', hx('5f5102'), False)
+    return g.solve('DEFHGABC', lambda s: s == 'O', 10, 2200)['O']
+
+def build():
+    z = header()
+    assert z[1:4] == push(1536) and z[40:42] == push(64)
+    z = z[:1] + push(1536, 10) + z[4:40] + hx('58') + z[42:]
+    j = {pc: v for pc, op, v in D.disassemble(b)[0] if v in D.disassemble(b)[1] and b[pc + op - 94] in [86, 87]}
+    j.update({521: 1171, 526: 1050, 547: 1036, 552: 557})
+    p = [(16, 202, z), (524, 526, push(36)), (529, 530, push(4))]
+    low = hx('60801b8060a01c17')
+    high = hx('60801c8060a01b1760201c')
+    for idx in (690, 693, 696, 699, 1085, 1093, 1101, 1106):
+        p.append((idx, idx + 1, (low if idx != 1106 else high) + b[idx:idx + 1]))
+    for pc in (1080, 1088, 1096):
+        p.append((pc, pc + 3, push(int.from_bytes(b[pc + 1:pc + 3], 'big') - 16)))
+    for pc, o, v in steps:
+        if v != 132:
+            continue
+        p.append((pc, pc + 2, push(128)))
+        at = pc + 6 if b[pc - 1] == 130 else pc + 4
+        p.append((at, at + 1, hx('60605116') + b[at:at + 1]))
+    p.extend([(539, 540, hx('8063ff0000000260605280')), (606, 639, hx('606051')), (544, 547, hx('60405280640100000001900462ffffff02602052')), (572, 600, hx('602051')), (1051, 1079, hx('602051')), (1172, 1174, hx('5f1960801c606052') + b[1172:1174]), (8, 11, push(2176))])
+    ins = [(pc, v) for pc, o, v in D.disassemble(b)[0] if 1172 <= pc < 2346 and v != None]
+    for i, (pc, v) in enumerate(ins):
+        if i % 77 in [18, 37, 56, 75]:
+            p.append((pc, pc + b[pc] - 94, push(v + 32)))
+    return rewrite(b, p, j)
+
+if __name__ == '__main__':
+    c = build()
+    a = json.loads((root/'ntt27410.json').read_text())
+    v = json.loads((root/'ntt27410.verified.json').read_text())
+    assert c == bytes.fromhex(a['bytecode'][2:])
+    assert a['source'] == (root/'ntt27410.yul').read_text()
+    assert hashlib.sha256(c).hexdigest() == v['bytecode_sha256']
+    assert hashlib.sha256(a['source'].encode()).hexdigest() == v['report']['source']['source_sha256']
+    print(len(c), v['metric_value'], v['bytecode_sha256'])
