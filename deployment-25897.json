@@ -1,0 +1,32 @@
+{
+  "sha256": "a36045b1a2dd646ac8b0b48ef29707256a0041c1e517338bffeb95bb92b4a90a",
+  "chain_id": 31337,
+  "hardfork": "prague",
+  "anvil": "anvil/v1.7.1",
+  "seed": 4747,
+  "valid_inputs": 69,
+  "invalid_inputs": 1028,
+  "rejected_wei": [
+    1,
+    2,
+    256,
+    18446744073709551616
+  ],
+  "mined_1_wei_status": 0,
+  "candidate_balance_wei": 0,
+  "previous_runtime_accepted_1_wei_in_eth_call": true,
+  "sample_zero_value_transactions": {
+    "candidate": {
+      "tx_gas": 60225,
+      "ntt_frame_gas": 25897
+    },
+    "reference": {
+      "tx_gas": 300051,
+      "ntt_frame_gas": 265723
+    },
+    "wrapper": {
+      "tx_gas": 69103,
+      "ntt_frame_gas": 25897
+    }
+  }
+}

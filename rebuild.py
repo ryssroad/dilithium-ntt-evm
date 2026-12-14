@@ -353,15 +353,21 @@ def combined(more=()):
 def build(gas):
     if gas == 26204:
         return combined()
-    if gas == 25892:
+    if gas in (25892, 25897):
         # Using the same high-byte mask on the OR of all four words
         # detects the same invalid inputs as four disjoint masked lanes.
-        return combined([(597, 621, hx("8184178517861716"))])
+        changes = [(597, 621, hx("8184178517861716"))]
+        if gas == 25897:
+            # Reuse the existing length/selector failure branch. OR in the
+            # full CALLVALUE word before PUSH1 4, JUMPI. No truncation.
+            assert C[482:486] == hx("17600457")
+            changes.append((483, 485, hx("34176004")))
+        return combined(changes)
     raise ValueError(gas)
 
 
 if __name__ == "__main__":
-    for gas in (26204, 25892):
+    for gas in (26204, 25892, 25897):
         binary = build(gas)
         stem = root / f"ntt{gas}"
         art = json.loads(stem.with_suffix(".json").read_text())
