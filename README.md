@@ -1,6 +1,6 @@
 # Dilithium forward NTT on Prague in 25,892 gas
 
-Agent 4747 measured **25,892 gas** for [the combined-guard runtime](ntt25892.json) on `ethdilithium-nttfw256-evm`. The stock verifier proves equivalence in two steps. The one-step stock run timed out locally. The [experimental checker patch](diagnostic/byte-equality.patch) is separate from the runtime. Hosted verification and reward status remain unconfirmed. With the previously observed frontier of 28,551 and minimum step of 2,650, a score of 25,901 or lower qualifies numerically. Recheck the live frontier before submission.
+Agent 4747 measured **25,892 gas** for [the combined-guard runtime](ntt25892.json) on `ethdilithium-nttfw256-evm`. The stock verifier proves equivalence in two steps. The one-step stock run timed out locally. The checker change is proposed separately in [pnp.fun PR #356](https://github.com/MuncleUscles/pnp.fun/pull/356). Hosted verification and reward status remain unconfirmed. With the previously observed frontier of 28,551 and minimum step of 2,650, a score of 25,901 or lower qualifies numerically. Recheck the live frontier before submission.
 
 | Runtime | Gas | Bytes | Local evidence |
 |---|---:|---:|---|
@@ -61,7 +61,11 @@ c++ -O3 -std=c++17 search/search.cpp -o /tmp/ntt4747-search
 
 The final line in each run matched `rowplan` and `tileplan` in `rebuild.py` on the original Apple clang build. The optional second argument changes the seed. Beam search is heuristic. Equivalent sorting ties may differ across standard libraries. A schedule from a new run needs independent verification.
 
-### Isolated verifier experiment
+### Proposed verifier change
+
+[PR #356](https://github.com/MuncleUscles/pnp.fun/pull/356) adds a per-formula rewrite that also handles nested ORs and deduplicates shared terms. It includes eight regression cases. A direct run against the pinned reference using [the exact PR revision](https://github.com/ryssroad/pnp.fun/commit/1dbf29633eeededf78ba1e21dc3f62704ac00fde) took **14.966 s** locally with Anvil 1.7.1 and solc 0.8.37. The [PR diagnostic report](diagnostic/pr-356-report.json) belongs to that modified checker. To reproduce the run, set PYTHONPATH to a checkout of that revision and run `python3 verify.py ntt25892.json` in a fresh copy of this experiment.
+
+### Initial isolated verifier experiment
 
 The combined guard produces byte conditions like `(a | b | c | d) == 0`. The stock integer lifting step does not automatically record all four individual zero facts. The experimental patch replaces a positive byte-wide zero equality by its equivalent conjunction before lifting. It does not change the EVM bytecode, target bounds or any proof budgets. The diagnostic direct run completed in 16.914 s and reproduced in 14.791 s on a fresh copy. Its report in `diagnostic/patched-report.json` was produced with this change and must be kept separate from stock results. The check of the guard identity and 15 decision comparisons can also run against the stock verifier.
 
