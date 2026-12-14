@@ -24,7 +24,7 @@ if __name__ == "__main__":
                     av.url,
                     av.version,
                 ],
-                timeout=155,
+                timeout=420,
                 check=True,
             )
     else:

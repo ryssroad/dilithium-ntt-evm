@@ -155,10 +155,9 @@ def header():
     g.node('F', 'f', hx('5f5102'), False)
     return g.solve('DEFHGABC', lambda s: s == 'O', 10, 2200)['O']
 
-def build():
+def interleaved():
     z = header()
-    assert z[1:4] == push(1536) and z[40:42] == push(64)
-    z = z[:1] + push(1536, 10) + z[4:40] + hx('58') + z[42:]
+    z = z[:1] + push(1536, 6) + z[4:40] + hx('58') + z[42:]
     j = {pc: v for pc, op, v in D.disassemble(b)[0] if v in D.disassemble(b)[1] and b[pc + op - 94] in [86, 87]}
     j.update({521: 1171, 526: 1050, 547: 1036, 552: 557})
     p = [(16, 202, z), (524, 526, push(36)), (529, 530, push(4))]
@@ -173,20 +172,204 @@ def build():
             continue
         p.append((pc, pc + 2, push(128)))
         at = pc + 6 if b[pc - 1] == 130 else pc + 4
-        p.append((at, at + 1, hx('60605116') + b[at:at + 1]))
-    p.extend([(539, 540, hx('8063ff0000000260605280')), (606, 639, hx('606051')), (544, 547, hx('60405280640100000001900462ffffff02602052')), (572, 600, hx('602051')), (1051, 1079, hx('602051')), (1172, 1174, hx('5f1960801c606052') + b[1172:1174]), (8, 11, push(2176))])
+        p.append((at, at + 1, hx('60801b') + b[at:at + 1]))
+    p.extend([(4, 5, b[2349:] + b[4:5]), (2349, len(b), b''), (544, 547, hx('60405280640100000001900462ffffff02602052')), (572, 600, hx('602051')), (1051, 1079, hx('602051'))])
     ins = [(pc, v) for pc, o, v in D.disassemble(b)[0] if 1172 <= pc < 2346 and v != None]
+    # In each 19-word row replace only the eight last-layer twiddles.
+    # Each is multiplied by the inverse of 2**128 in the coefficient field.
     for i, (pc, v) in enumerate(ins):
-        if i % 77 in [18, 37, 56, 75]:
-            p.append((pc, pc + b[pc] - 94, push(v + 32)))
+        if i % 77 < 76 and i % 77 % 19 == 0:
+            p.append((pc, pc + 2, push(v + 4)))
+        elif i % 77 < 76 and 18 - i % 77 % 19 in (12, 4, 6, 17, 11, 13, 15, 16):
+            p.append((pc, pc + b[pc] - 94, push(v * pow(2, -128, q) % q)))
+    for pc in (517, 663, 1046):
+        del j[pc]
+        p.append((pc, pc + 3, push(4)))
     return rewrite(b, p, j)
 
-if __name__ == '__main__':
-    c = build()
-    a = json.loads((root/'ntt27410.json').read_text())
-    v = json.loads((root/'ntt27410.verified.json').read_text())
-    assert c == bytes.fromhex(a['bytecode'][2:])
-    assert a['source'] == (root/'ntt27410.yul').read_text()
-    assert hashlib.sha256(c).hexdigest() == v['bytecode_sha256']
-    assert hashlib.sha256(a['source'].encode()).hexdigest() == v['report']['source']['source_sha256']
-    print(len(c), v['metric_value'], v['bytecode_sha256'])
+C = interleaved()
+U = (1 << 256) - 1
+ins, ds = D.disassemble(C)
+assert len(C) == 2349
+rowplan = '20 pfhomklinbqcagjde 80333982328282168435838336163894368416813685168589820293168c81029587163798348036881697168e029902848f02039b028f8202019c02039c0201970280820191039a8882030297018282039402910185810395018385019b818301210323039a848603029b81830125032701029181830129032b8183012d032f'
+tileplan = '16 9511108080959e2f30983e9f13148b1884171982821581811a591b59168392128a228327289532808a3399349b1c1d80821e591f5993249d3f449a20218c81269c25818129592a59238131942b2c8a812d59864388494a9a2e59358236378082385939593a3b80823c593d59409041428183468181475948594581814b594c59'
+
+
+# Preserve the 1-gas saving from PC when a shift sits at byte 64.
+# Widening other PUSH instructions to place the shift costs only code space.
+def align(z, budget):
+    dp = {(20, 0): b''}
+    for pc, o, v in D.disassemble(z)[0]:
+        if pc > 128:
+            dp = {(a, k): r + z[pc:] for (a, k), r in dp.items()}
+            break
+        raw = z[pc:pc + 1 + (o - 95 if v != None else 0)]
+        nv = {}
+        for (a, k), r in dp.items():
+            nv[a + len(raw), k] = r + raw
+            if v == a and v in (64, 128):
+                nv[a + 1, k + 1] = r + hx('58')
+            if v and a < 128:
+                for size in range(len(raw), min(33, len(raw) + budget - (len(r) - pc))):
+                    nv.setdefault((a + 1 + size, k), r + push(v, size))
+        dp = nv
+    return min(((-cnt, len(p), p) for (n, cnt), p in dp.items() if len(p) <= budget + len(z)), default=(0, len(z), z))[2]
+
+
+# Replay the selected reverse schedule in forward order.
+# Bytes 32..47 tag projections, with the low bit selecting operand order.
+# Bytes 50..53 load words, 54 shifts by 64, 55..56 scale, 57 emits the mask.
+# Other bytes are ordinary EVM opcodes.
+def expand(raw):
+    body = bytearray()
+    for op in raw:
+        if 32 <= op < 48:
+            j = (op - 32) // 2
+            where = [203, 252, 280, 309, 346, 373, 405, 432][j]
+            body += C[where:where + 4] + (hx('8260801c91819360801b') if not op % 2 else hx('8160801c9160801b8193')) + C[where + 14:where + 27]
+            if j % 4 == 3:
+                body += C[336:341]
+        elif 50 <= op <= 53:
+            off = [0, 1024, 512, 1536][op - 50]
+            body += (push(off) + hx('01') if off else b'') + hx('51')
+        elif op == 54:
+            body += hx('60401c')
+        elif op == 55:
+            body += hx('5f5102') + push(bias * ((1 << 128) + 1)) + hx('01')
+        elif op == 56:
+            body += hx('5f5102')
+        elif op == 57:
+            body += push(((1 << 64) - 1) * ((1 << 128) + 1))
+        else:
+            body.append(op)
+    return bytes(body)
+
+
+# Replace the whole row body, relocate later absolute addresses and
+# permute each row's 17 twiddles according to the chosen initial stack.
+def candidate(line):
+    sw, order, raw = line.split()
+    assert sorted(order) == list("abcdefghijklmnopq")
+    assert int(sw) == sum(144 <= tag <= 159 for tag in hx(raw))
+    body = expand(hx(raw))
+    z = align(body, 2353 - len(C) + 444 - len(body))
+    new = bytearray(C[:20] + z + C[464:])
+    shift = len(new) - len(C)
+    for p, o, v in ins:
+        if p >= 1168:
+            break
+        if v != None and v in ds and (v >= 465):
+            if p not in (486, 491, 527, 534) and C[p + o - 94] not in (86, 87) and (v not in (1168, 1038, 1025, 540)):
+                continue
+            assert o == 97, (p, v)
+            pos = p + 1 + (shift if p >= 465 else 0)
+            new[pos:pos + 2] = (v + shift).to_bytes(2, 'big')
+    frame = [(p, v) for p, o, v in ins if 1169 <= p < len(C) - 3]
+    assert len(frame) == 308, len(frame)
+    for i in range(0, 308, 77):
+        for j in range(4):
+            idx = i + 19 * j + 1
+            a1 = frame[idx][0]
+            end = frame[idx + 17][0]
+            nums = [v for p, v in frame[idx:idx + 17]][::-1]
+            block = b''.join((push(nums[ord(k) - 97]) for k in order[:17]))
+            assert len(block) == end - a1
+            new[a1 + shift:end + shift] = block
+    return bytes(new)
+
+
+# Translate edits expressed in offsets of the 26,965 runtime to the new row size.
+def edit(code, sections):
+    delta = len(code) - len(C)
+
+    def move(p):
+        return p + delta if p >= 464 else p
+    j = {move(p): move(v) for p, o, v in ins if p in (0, 486, 491, 530, 535, 744, 1159, 1164)}
+    return rewrite(code, [(move(p), move(e), r) for p, e, r in sections], j)
+
+
+# Use the freed space to emit the range-check increment directly.
+# The remaining mask goes at offset 64, preserving the original MSIZE.
+def inlineinc():
+    return [(505, 513, b''), (527, 529, push(64)), (555, 557, push(64)), (1039, 1041, push(64)), (624, 627, push(U // 4294967295 * 8191))]
+
+
+# Both loop indices are 4 modulo 32 and can never equal 255.
+def trim():
+    return [(739, 742, push(255)), (1154, 1157, push(255))]
+
+# Recover the expression graph of the sixteen intermediate stores.
+# Nodes 0..15 correspond to existing stack slots, later ones to operations.
+nodes = []
+s = list(range(16))
+out = []
+for p, o, v in ins:
+    if not 750 <= p < 1024:
+        continue
+    if v != None:
+        if p == 750:
+            s.append(16)
+            nodes.append((-1, -1, push(v)))
+        else:
+            s.append(-v)
+    elif 128 <= o <= 143:
+        s.append(s[127 - o])
+    elif 144 <= o <= 159:
+        s[-1], s[142 - o] = (s[142 - o], s[-1])
+    elif o == 89:
+        out.append(s.pop())
+    elif o == 82:
+        pass
+    elif o in (1, 2, 3):
+        x, y = (s.pop(), s.pop())
+        if o == 2:
+            if x >= 0:
+                x, y = (y, x)
+            assert x < 0
+            nodes.append((y, -1, push(-x) + hx('02')))
+        else:
+            nodes.append((y, x, bytes([o])))
+        s.append(15 + len(nodes))
+    else:
+        assert False
+assert not s
+
+
+# Replay the selected expression order. A 0x59 marker emits MSIZE MSTORE.
+def pass1(line):
+    data = bytearray()
+    for k in hx(line.split()[1]):
+        if k >= 128:
+            data.append(k)
+        elif k == 89:
+            data += hx('5952')
+        else:
+            data += nodes[k - 16][2]
+    return [(750, 1024, bytes(data))]
+
+def combined(more=()):
+    return edit(candidate(rowplan), inlineinc() + trim() + pass1(tileplan) + list(more))
+
+def build(gas):
+    if gas == 26204:
+        return combined()
+    if gas == 25892:
+        # Using the same high-byte mask on the OR of all four words
+        # detects the same invalid inputs as four disjoint masked lanes.
+        return combined([(597, 621, hx("8184178517861716"))])
+    raise ValueError(gas)
+
+
+if __name__ == "__main__":
+    for gas in (26204, 25892):
+        binary = build(gas)
+        stem = root / f"ntt{gas}"
+        art = json.loads(stem.with_suffix(".json").read_text())
+        report = json.loads(stem.with_suffix(".gas.json").read_text())
+        assert binary == bytes.fromhex(art["bytecode"][2:])
+        assert art["source"] == stem.with_suffix(".yul").read_text()
+        assert hashlib.sha256(binary).hexdigest() == report["sha256"]
+        assert hashlib.sha256(art["source"].encode()).hexdigest() == report["source"]["source_sha256"]
+        assert len(binary) == report["size"] <= 2353
+        assert report["maximum"]["gas"] == report["maximum"]["revm_gas"] == gas
+        print(gas, len(binary), report["sha256"])

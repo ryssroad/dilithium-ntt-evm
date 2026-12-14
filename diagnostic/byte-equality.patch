@@ -1,0 +1,25 @@
+--- a/ratchet/bv2int.py
++++ b/ratchet/bv2int.py
+@@ -1110,4 +1110,22 @@
+ def lift(formulas):
++    # A bitwise OR is zero iff all of its operands are zero. Split only
++    # equations between byte-wide OR terms and zero, preserving each equation
++    # in place, including under negation. Avoid a BV2Int fallback on the OR.
++    replacements = {}
++    for formula in formulas:
++        items = []
++        _conjuncts(formula, items)
++        for item in items:
++            if not z3.is_eq(item):
++                continue
++            a, b = item.children()
++            if z3.is_bv_value(a):
++                a, b = b, a
++            if (z3.is_bv_value(b) and b.as_long() == 0 and
++                    z3.is_app_of(a, z3.Z3_OP_BOR) and a.size() == 8):
++                replacements[item.get_id()] = (item, z3.And([x == b for x in a.children()]))
++    if replacements:
++        formulas = [z3.substitute(f, *replacements.values()) for f in formulas]
+     lifter = Lifter()
+     for f in formulas:
+         lifter.add_facts(f)

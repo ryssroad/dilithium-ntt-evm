@@ -1,0 +1,12 @@
+{
+  "sha256": "ec0f60df02e34bb029dc45ddfddfb08ace54aec5ff2df6e4fe388e60eec429f3",
+  "positions": 256,
+  "invalid_values": [
+    "0x7fe001",
+    "0x1000000",
+    "0xffffe001",
+    "0xffffffff"
+  ],
+  "checked": 1024,
+  "negative_control": "Omitting the first input word from the mask accepted 0xffffffff at index 0."
+}
